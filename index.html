@@ -1,0 +1,698 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+<title>Watermelon Eater</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+
+  html, body {
+    background: #0a0a0f;
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+    overflow: hidden;
+    width: 100%;
+    height: 100%;
+  }
+
+  #container {
+    position: relative;
+    width: 100vw;
+    height: 100vh;
+    height: 100dvh;
+  }
+
+  #webcam {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    transform: scaleX(-1);  /* mirror = natural selfie view */
+    opacity: 0;
+    transition: opacity 0.8s ease;
+  }
+  #webcam.ready { opacity: 1; }
+
+  #vignette {
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(ellipse at center, transparent 38%, rgba(0,0,0,0.5) 100%);
+    pointer-events: none;
+  }
+
+  /* Canvas is NOT CSS-mirrored — we mirror the landmark coords in JS instead,
+     so screen coordinates == canvas coordinates (no double-flip). */
+  #canvas {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+  }
+
+  #hud {
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: max(16px, env(safe-area-inset-top)) 22px 0;
+    pointer-events: none;
+    z-index: 10;
+  }
+  #score-display {
+    font-size: 13px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: rgba(255,255,255,0.55);
+  }
+  #score-display span {
+    font-size: 28px;
+    font-weight: 700;
+    color: #fff;
+    letter-spacing: -0.02em;
+  }
+  #bite-display {
+    font-size: 13px;
+    font-weight: 500;
+    color: rgba(255,180,180,0.9);
+    letter-spacing: 0.04em;
+    text-align: right;
+    min-width: 110px;
+  }
+
+  #status {
+    position: absolute;
+    bottom: max(24px, env(safe-area-inset-bottom));
+    left: 50%;
+    transform: translateX(-50%);
+    background: rgba(0,0,0,0.6);
+    backdrop-filter: blur(8px);
+    border: 1px solid rgba(255,255,255,0.12);
+    color: rgba(255,255,255,0.78);
+    font-size: 13px;
+    font-weight: 500;
+    padding: 9px 18px;
+    border-radius: 999px;
+    letter-spacing: 0.02em;
+    z-index: 20;
+    transition: opacity 0.5s ease;
+    text-align: center;
+    max-width: 86vw;
+  }
+
+  /* Tap-to-start overlay (mobile camera needs a user gesture) */
+  #start-screen {
+    position: absolute;
+    inset: 0;
+    z-index: 100;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 22px;
+    background: #0a0a0f;
+    text-align: center;
+    padding: 24px;
+  }
+  #start-screen h1 {
+    color: #fff;
+    font-size: 26px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+  #start-screen p {
+    color: rgba(255,255,255,0.55);
+    font-size: 14px;
+    max-width: 300px;
+    line-height: 1.5;
+  }
+  #start-btn {
+    background: #e8334f;
+    color: #fff;
+    border: none;
+    font-size: 17px;
+    font-weight: 600;
+    padding: 15px 40px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: transform 0.15s ease, background 0.15s ease;
+  }
+  #start-btn:active { transform: scale(0.95); background: #c8283f; }
+
+  .bite-pop {
+    position: absolute;
+    font-size: 20px;
+    font-weight: 800;
+    pointer-events: none;
+    animation: pop-up 0.45s ease-out forwards;
+    z-index: 20;
+    text-shadow: 0 0 12px rgba(0,0,0,0.85);
+    color: #ff6b81;
+  }
+  @keyframes pop-up {
+    0%   { opacity: 1; transform: translateY(0) scale(0.9); }
+    45%  { opacity: 1; transform: translateY(-16px) scale(1.2); }
+    100% { opacity: 0; transform: translateY(-30px) scale(1); }
+  }
+</style>
+</head>
+<body>
+
+<div id="container">
+  <video id="webcam" autoplay playsinline muted></video>
+  <div id="vignette"></div>
+  <canvas id="canvas"></canvas>
+
+  <div id="hud">
+    <div id="score-display">Bites <span id="score-val">0</span></div>
+    <div id="bite-display"></div>
+  </div>
+
+  <div id="status" style="opacity:0">Starting…</div>
+
+  <div id="start-screen">
+    <h1>🍉 Watermelon Eater</h1>
+    <p>Cup the watermelon from the bottom, lift it to your mouth, and open and close your mouth to take a bite.</p>
+    <button id="start-btn">Tap to start</button>
+  </div>
+</div>
+
+<script type="module">
+import {
+  HandLandmarker,
+  FaceLandmarker,
+  FilesetResolver
+} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+
+const video    = document.getElementById("webcam");
+const canvas   = document.getElementById("canvas");
+const ctx      = canvas.getContext("2d");
+const statusEl = document.getElementById("status");
+const scoreEl  = document.getElementById("score-val");
+const biteEl   = document.getElementById("bite-display");
+const startScreen = document.getElementById("start-screen");
+const startBtn = document.getElementById("start-btn");
+
+// ─────────────────────────────────────────
+// Sizing (mobile-aware: uses innerHeight for the address-bar issue)
+// ─────────────────────────────────────────
+let W = 0, H = 0, R = 90;
+let fleshCanvas, fleshCtx;
+
+// Triangular wedge geometry (recomputed on resize). The wedge ANCHOR is the
+// bottom tip of the rind — that's the point that sits in the hand.
+const WEDGE = { wBase: 0, hFlesh: 0, rind: 0, totalH: 0, margin: 0, Ax: 0, Ay: 0 };
+
+function resize() {
+  W = window.innerWidth;
+  H = window.innerHeight;
+  canvas.width  = W;
+  canvas.height = H;
+  document.getElementById("container").style.height = H + "px";
+
+  // Smaller piece, scaled to the shorter screen dimension
+  R = Math.min(W, H) * 0.16;
+
+  WEDGE.wBase  = R * 0.85;     // half-width of the flesh base
+  WEDGE.hFlesh = R * 1.7;      // apex-to-base height of the red flesh
+  WEDGE.rind   = R * 0.40;     // green rind cap depth below the base
+  WEDGE.totalH = WEDGE.hFlesh + WEDGE.rind;
+  WEDGE.margin = R * 0.55;     // room for scallop overflow on the offscreen canvas
+
+  // Offscreen canvas for the flesh (so carved bites become transparent → webcam)
+  fleshCanvas = document.createElement("canvas");
+  fleshCanvas.width  = Math.ceil(2 * WEDGE.wBase + 2 * WEDGE.margin);
+  fleshCanvas.height = Math.ceil(WEDGE.totalH + 2 * WEDGE.margin);
+  WEDGE.Ax = fleshCanvas.width / 2;            // anchor (bottom tip) in offscreen coords
+  WEDGE.Ay = WEDGE.totalH + WEDGE.margin;
+  fleshCtx = fleshCanvas.getContext("2d");
+
+  if (!melon.held) resetMelonPosition();
+}
+window.addEventListener("resize", resize);
+window.addEventListener("orientationchange", () => setTimeout(resize, 200));
+
+// ─────────────────────────────────────────
+// Game state
+// ─────────────────────────────────────────
+let totalBites = 0;
+
+// Bite marks in wedge-local terms: t = 0 (apex) → 1 (base), x = fraction of wBase,
+// r = fraction of wBase. Ordered apex→base so you eat down toward the rind.
+const BITE_MARKS = [
+  { t: 0.16, x:  0.00, r: 0.46 },
+  { t: 0.38, x:  0.00, r: 0.52 },
+  { t: 0.58, x: -0.42, r: 0.50 },
+  { t: 0.58, x:  0.42, r: 0.50 },
+  { t: 0.78, x: -0.48, r: 0.54 },
+  { t: 0.78, x:  0.48, r: 0.54 },
+  { t: 0.95, x: -0.52, r: 0.56 },
+  { t: 0.95, x:  0.52, r: 0.56 },
+];
+const BITES_TO_FINISH = BITE_MARKS.length;
+
+// melon.x / melon.y are the ANCHOR (bottom tip of the rind, held in the hand).
+const melon = {
+  x: 0, y: 0, targetX: 0, targetY: 0,
+  held: false,
+  bitesTaken: 0,
+  cooldown: 0,
+  bobble: 0,
+  finished: false,
+  lostFrames: 0,
+};
+
+function apexPoint() {
+  return { x: melon.x, y: melon.y - WEDGE.totalH };   // top of the flesh, toward the mouth
+}
+
+function resetMelonPosition() {
+  melon.x = W / 2;
+  melon.y = H * 0.78;          // anchor low so the wedge stands up into view
+  melon.targetX = melon.x;
+  melon.targetY = melon.y;
+}
+
+function newWatermelon() {
+  melon.bitesTaken = 0;
+  melon.held = false;
+  melon.finished = false;
+  melon.lostFrames = 0;
+  resetMelonPosition();
+  biteEl.textContent = "";
+}
+
+// ─────────────────────────────────────────
+// Camera + models
+// ─────────────────────────────────────────
+let handLandmarker = null;
+let faceLandmarker = null;
+
+async function startCamera() {
+  const stream = await navigator.mediaDevices.getUserMedia({
+    video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } },
+    audio: false,
+  });
+  video.srcObject = stream;
+  await new Promise((res) => {
+    video.addEventListener("loadeddata", () => { video.play(); res(); }, { once: true });
+  });
+  video.classList.add("ready");
+}
+
+async function initMediaPipe() {
+  const vision = await FilesetResolver.forVisionTasks(
+    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm"
+  );
+  handLandmarker = await HandLandmarker.createFromOptions(vision, {
+    baseOptions: {
+      modelAssetPath: "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task",
+      delegate: "GPU",
+    },
+    runningMode: "VIDEO",
+    numHands: 1,
+  });
+  faceLandmarker = await FaceLandmarker.createFromOptions(vision, {
+    baseOptions: {
+      modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task",
+      delegate: "GPU",
+    },
+    runningMode: "VIDEO",
+    numFaces: 1,
+  });
+}
+
+// ─────────────────────────────────────────
+// Coordinate mapping
+//   MediaPipe gives normalized coords on the FULL camera frame.
+//   The video is shown with object-fit: cover (cropped) AND CSS-mirrored.
+//   This maps a landmark to the exact on-screen pixel it appears at.
+// ─────────────────────────────────────────
+function lmToCanvas(lm) {
+  const vw = video.videoWidth  || W;
+  const vh = video.videoHeight || H;
+  const scale = Math.max(W / vw, H / vh);          // object-fit: cover
+  const dispW = vw * scale, dispH = vh * scale;
+  const offX = (W - dispW) / 2, offY = (H - dispH) / 2;
+  let sx = lm.x * vw * scale + offX;               // un-mirrored display x
+  const sy = lm.y * vh * scale + offY;
+  sx = W - sx;                                      // mirror to match the video
+  return { x: sx, y: sy };
+}
+
+// ─────────────────────────────────────────
+// Hand helpers
+// ─────────────────────────────────────────
+const WRIST = 0;
+const TIPS = [4, 8, 12, 16, 20];               // thumb,index,middle,ring,pinky tips
+const MCPS = [2, 5, 9, 13, 17];
+const THUMB_TIP = 4, INDEX_TIP = 8;
+
+function dist2D(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
+
+function gripStrength(lm) {
+  let openness = 0;
+  for (let i = 0; i < 5; i++) {
+    openness += dist2D(lm[TIPS[i]], lm[WRIST]) / dist2D(lm[MCPS[i]], lm[WRIST]);
+  }
+  return openness / 5;          // >~1.3 open hand, <~1.15 gripping
+}
+
+function grabPoint(lm) {
+  const t = lm[THUMB_TIP], i = lm[INDEX_TIP];
+  return lmToCanvas({ x: (t.x + i.x) / 2, y: (t.y + i.y) / 2 });
+}
+
+// Palm center = wrist + the four knuckles, averaged. Stable whether the palm
+// or the back of the hand faces the camera, so you can hold it either way.
+function palmCenter(lm) {
+  const idx = [0, 5, 9, 13, 17];
+  let x = 0, y = 0;
+  for (const i of idx) { x += lm[i].x; y += lm[i].y; }
+  return lmToCanvas({ x: x / idx.length, y: y / idx.length });
+}
+
+// ─────────────────────────────────────────
+// Face / mouth helpers (detection only — no drawing)
+// ─────────────────────────────────────────
+const UPPER_LIP = 13, LOWER_LIP = 14, FACE_TOP = 10, FACE_BOTTOM = 152;
+const MOUTH_OPEN_T  = 0.050;    // ratio above this → mouth opens
+const MOUTH_CLOSE_T = 0.028;    // ratio below this → mouth closes (hysteresis kills jitter)
+
+function mouthOpenRatio(lm) {
+  return dist2D(lm[UPPER_LIP], lm[LOWER_LIP]) / dist2D(lm[FACE_TOP], lm[FACE_BOTTOM]);
+}
+function mouthCenterCanvas(lm) {
+  const u = lmToCanvas(lm[UPPER_LIP]);
+  const l = lmToCanvas(lm[LOWER_LIP]);
+  return { x: (u.x + l.x) / 2, y: (u.y + l.y) / 2 };
+}
+
+// ─────────────────────────────────────────
+// Live tracked state
+// ─────────────────────────────────────────
+let handTips = [];          // [{x,y}] canvas coords for the 5 fingertips
+let handGripping = false;
+let mouthOpen = false;      // debounced open/closed state (hysteresis)
+let armedForBite = false;   // true once the mouth opened while the wedge was at the mouth
+
+// ─────────────────────────────────────────
+// Drawing: fingertips only
+// ─────────────────────────────────────────
+function drawFingertips() {
+  for (const p of handTips) {
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 9, 0, Math.PI * 2);
+    ctx.fillStyle = handGripping ? "rgba(255,120,140,0.35)" : "rgba(255,255,255,0.22)";
+    ctx.fill();
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 5, 0, Math.PI * 2);
+    ctx.fillStyle = handGripping ? "#ff7890" : "rgba(255,255,255,0.95)";
+    ctx.fill();
+  }
+}
+
+// ─────────────────────────────────────────
+// Drawing: the watermelon wedge.
+//   Anchor (m.x, m.y) = bottom tip of the rind, held in the hand.
+//   Green rind cap at the bottom, red flesh triangle tapering up to the mouth.
+//   Flesh is drawn with nothing behind it, so carved bites reveal the WEBCAM.
+//   The rind is drawn ON TOP afterward, so it survives until only the rind is left.
+// ─────────────────────────────────────────
+function drawWatermelon(m) {
+  const bob = Math.sin(m.bobble) * (m.held ? 1.2 : 4);
+  const ax = m.x, ay = m.y + bob;            // anchor (bottom tip) on the main canvas
+  const { wBase, hFlesh, rind, totalH, Ax, Ay } = WEDGE;
+
+  // Flesh triangle in offscreen coords
+  const apex  = { x: Ax, y: Ay - totalH };
+  const baseL = { x: Ax - wBase, y: Ay - rind };
+  const baseR = { x: Ax + wBase, y: Ay - rind };
+
+  const oc = fleshCtx;
+  oc.clearRect(0, 0, fleshCanvas.width, fleshCanvas.height);
+
+  // red flesh — triangle with a slightly rounded apex
+  oc.beginPath();
+  oc.moveTo(baseL.x, baseL.y);
+  oc.lineTo(apex.x - wBase * 0.06, apex.y + hFlesh * 0.04);
+  oc.quadraticCurveTo(apex.x, apex.y, apex.x + wBase * 0.06, apex.y + hFlesh * 0.04);
+  oc.lineTo(baseR.x, baseR.y);
+  oc.closePath();
+  const grad = oc.createLinearGradient(0, apex.y, 0, baseL.y);
+  grad.addColorStop(0, "#ff8a98");
+  grad.addColorStop(1, "#e8334f");
+  oc.fillStyle = grad;
+  oc.fill();
+
+  // seeds, spread through the flesh (t = fraction apex→base)
+  oc.fillStyle = "#2a1a0a";
+  const seeds = [
+    [0.40, -0.2], [0.55, 0.25], [0.62, -0.35], [0.74, 0.15],
+    [0.80, -0.45], [0.86, 0.40], [0.70, -0.05], [0.90, -0.1],
+  ];
+  for (const [t, xf] of seeds) {
+    const cxs = Ax + xf * wBase * t;
+    const cys = (Ay - totalH) + t * hFlesh;
+    oc.save();
+    oc.translate(cxs, cys);
+    oc.rotate(0.4);
+    oc.beginPath();
+    oc.ellipse(0, 0, R * 0.05, R * 0.025, 0, 0, Math.PI * 2);
+    oc.fill();
+    oc.restore();
+  }
+
+  // carve bites — each bite is a main chomp + a ring of scallops (teeth marks)
+  oc.globalCompositeOperation = "destination-out";
+  for (let i = 0; i < m.bitesTaken; i++) {
+    const b = BITE_MARKS[i];
+    const bx = Ax + b.x * wBase;
+    const by = (Ay - totalH) + b.t * hFlesh;
+    const br = b.r * wBase;
+    oc.beginPath();
+    oc.arc(bx, by, br, 0, Math.PI * 2);
+    oc.fill();
+    const scallops = 7;
+    for (let k = 0; k < scallops; k++) {
+      const ang = (k / scallops) * Math.PI * 2 + i * 1.3;
+      oc.beginPath();
+      oc.arc(bx + Math.cos(ang) * br * 0.8, by + Math.sin(ang) * br * 0.8, br * 0.4, 0, Math.PI * 2);
+      oc.fill();
+    }
+  }
+  oc.globalCompositeOperation = "source-over";
+
+  // composite flesh onto the main canvas (holes are transparent → webcam shows through)
+  ctx.save();
+  if (m.held) {
+    ctx.shadowColor = "rgba(255,40,70,0.45)";
+    ctx.shadowBlur = 12;
+  }
+  ctx.drawImage(fleshCanvas, ax - Ax, ay - Ay);
+  ctx.restore();
+
+  // ----- Rind cap + pith, drawn ON TOP at the bottom (anchor-relative) -----
+  ctx.save();
+  ctx.translate(ax, ay);
+  // pale pith stripe along the flesh/rind seam
+  ctx.beginPath();
+  ctx.moveTo(-wBase, -rind);
+  ctx.lineTo(wBase, -rind);
+  ctx.strokeStyle = "#eafbe0";
+  ctx.lineWidth = Math.max(2, R * 0.10);
+  ctx.lineCap = "round";
+  ctx.stroke();
+  // green rind cap (bulges down to the tip at the anchor)
+  ctx.beginPath();
+  ctx.moveTo(-wBase, -rind);
+  ctx.lineTo(wBase, -rind);
+  ctx.quadraticCurveTo(0, rind * 1.3, -wBase, -rind);
+  ctx.closePath();
+  ctx.fillStyle = "#2f8f3a";
+  ctx.fill();
+  // darker rind edge accent
+  ctx.beginPath();
+  ctx.moveTo(-wBase, -rind);
+  ctx.quadraticCurveTo(0, rind * 1.3, wBase, -rind);
+  ctx.strokeStyle = "rgba(20,90,30,0.5)";
+  ctx.lineWidth = Math.max(1.5, R * 0.04);
+  ctx.stroke();
+  ctx.restore();
+}
+
+// ─────────────────────────────────────────
+// Juice particles
+// ─────────────────────────────────────────
+const particles = [];
+function spawnJuice(x, y) {
+  for (let i = 0; i < 9; i++) {
+    const a = -Math.PI / 2 + (Math.random() - 0.5) * 1.7;   // sprays upward toward the bite
+    const s = 1.5 + Math.random() * 2.8;
+    particles.push({
+      x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s,
+      life: 1, r: 1.5 + Math.random() * 2.2,
+      color: Math.random() > 0.7 ? "#2a1a0a" : "#ff5a6e",
+    });
+  }
+}
+function updateParticles() {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx; p.y += p.vy; p.vy += 0.22; p.life -= 0.07;   // faster, tighter
+    if (p.life <= 0) { particles.splice(i, 1); continue; }
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, p.life);
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+    ctx.fillStyle = p.color;
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function showBitePop(x, y) {
+  const el = document.createElement("div");
+  el.className = "bite-pop";
+  el.textContent = "chomp!";
+  el.style.left = `${x}px`;          // screen x == canvas x now (no flip)
+  el.style.top  = `${y - 30}px`;
+  document.getElementById("container").appendChild(el);
+  setTimeout(() => el.remove(), 450);
+}
+
+// ─────────────────────────────────────────
+// Main loop
+// ─────────────────────────────────────────
+let lastDet = 0;
+let parity = 0;
+
+function tick(ts) {
+  requestAnimationFrame(tick);
+  ctx.clearRect(0, 0, W, H);
+
+  if (melon.held) {
+    melon.x += (melon.targetX - melon.x) * 0.35;
+    melon.y += (melon.targetY - melon.y) * 0.35;
+  }
+  melon.bobble += 0.05;
+  if (melon.cooldown > 0) melon.cooldown--;
+
+  drawWatermelon(melon);
+  updateParticles();
+  drawFingertips();
+
+  if (video.readyState < 2 || !handLandmarker) return;
+
+  if (ts - lastDet >= 33) {
+    lastDet = ts;
+    parity++;
+
+    // Hand every detection tick (drives the follow)
+    const hand = handLandmarker.detectForVideo(video, ts);
+    if (hand.landmarks && hand.landmarks.length > 0) {
+      const lm = hand.landmarks[0];
+      const grip = gripStrength(lm);
+      handGripping = grip < 1.2;
+      handTips = TIPS.map((idx) => lmToCanvas(lm[idx]));
+      melon.lostFrames = 0;
+
+      const palm = palmCenter(lm);   // stable whether palm or back of hand faces camera
+
+      // Pick up: bring the hand near the rind (the bottom of the wedge). No fist needed —
+      // any natural hold works; only a wide-splayed hand is treated as "let go".
+      const dToRind = Math.hypot(palm.x - melon.x, palm.y - melon.y);
+      if (!melon.held && dToRind < R * 1.6 && grip < 1.5) melon.held = true;
+
+      if (melon.held) {
+        if (grip > 1.6) {
+          melon.held = false;        // hand splayed wide open → drop it
+        } else {
+          melon.targetX = palm.x;    // rind tip rides the palm
+          melon.targetY = palm.y;
+        }
+      }
+    } else {
+      handTips = [];
+      handGripping = false;
+      // Lost the hand for a moment → set the wedge down where it was
+      if (melon.held && ++melon.lostFrames > 18) melon.held = false;
+    }
+
+    // Face every other tick (mouth state doesn't need 30fps)
+    if (parity % 2 === 0 && faceLandmarker) {
+      const face = faceLandmarker.detectForVideo(video, ts + 1);
+      if (face.faceLandmarks && face.faceLandmarks.length > 0) {
+        const flm = face.faceLandmarks[0];
+
+        // Hysteresis: open above OPEN_T, close below CLOSE_T, hold state in between
+        const ratio = mouthOpenRatio(flm);
+        if (!mouthOpen && ratio > MOUTH_OPEN_T) mouthOpen = true;
+        else if (mouthOpen && ratio < MOUTH_CLOSE_T) mouthOpen = false;
+
+        const apex = apexPoint();              // top of the flesh, what reaches the mouth
+        const mc = mouthCenterCanvas(flm);
+        const nearMouth = melon.held && Math.hypot(apex.x - mc.x, apex.y - mc.y) < R * 1.3;
+
+        // Arm the bite when the mouth opens at the wedge; fire it when the mouth CLOSES.
+        if (nearMouth && mouthOpen) armedForBite = true;
+        if (!nearMouth) armedForBite = false;
+
+        const canBite = !melon.finished && melon.cooldown === 0 && melon.bitesTaken < BITES_TO_FINISH;
+        if (armedForBite && !mouthOpen && nearMouth && canBite) {
+          armedForBite = false;
+          melon.bitesTaken++;
+          totalBites++;
+          scoreEl.textContent = totalBites;
+          melon.cooldown = 4;                  // tiny jitter guard only
+          spawnJuice(apex.x, apex.y + R * 0.2);
+          showBitePop(apex.x, apex.y);
+
+          const left = BITES_TO_FINISH - melon.bitesTaken;
+          if (left > 0) {
+            biteEl.textContent = `${left} bite${left === 1 ? "" : "s"} left`;
+          } else {
+            melon.finished = true;
+            biteEl.textContent = "just the rind! 🍉";
+            setTimeout(newWatermelon, 1500);
+          }
+        }
+      } else {
+        mouthOpen = false;
+        armedForBite = false;
+      }
+    }
+  }
+}
+
+// ─────────────────────────────────────────
+// Boot (on tap — required for mobile camera)
+// ─────────────────────────────────────────
+startBtn.addEventListener("click", async () => {
+  startBtn.disabled = true;
+  startBtn.textContent = "Starting…";
+  resize();
+  try {
+    statusEl.style.opacity = "1";
+    statusEl.textContent = "Requesting camera…";
+    await startCamera();
+    statusEl.textContent = "Loading hand + face tracking…";
+    await initMediaPipe();
+    startScreen.style.display = "none";
+    statusEl.textContent = "Hold the watermelon from the bottom and chew to eat it!";
+    setTimeout(() => { statusEl.style.opacity = "0"; }, 3500);
+    requestAnimationFrame(tick);
+  } catch (e) {
+    startScreen.style.display = "flex";
+    startBtn.disabled = false;
+    startBtn.textContent = "Tap to start";
+    statusEl.style.opacity = "1";
+    statusEl.textContent = "Camera blocked — allow camera access and try again.";
+    console.error(e);
+  }
+});
+</script>
+</body>
+</html>
